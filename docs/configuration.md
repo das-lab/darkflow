@@ -1,6 +1,4 @@
-# Configuration decisions, 18 December 2026
-
-See the [before and after measurements](engineering-notes.md#2026-12-18-configuration-validation) and per-run data.
+# Configuration
 
 ## Standard use
 
@@ -18,15 +16,33 @@ for stdout. Select a different path for each simultaneous capture.
 
 ### User settings
 
-| Surface | Decision and reason |
-| --- | --- |
-| No arguments, `-c/--config-file`, `-f/--features` | Keep TUI, TOML and direct invocation. The seven [schemas](../README.md#feature-sets) serve different consumers. Only one global settings source is accepted. Previously the file silently won. |
-| `pcap PATH`, `realtime INTERFACE`, `--ingress-only`, `--promiscuous` | Keep explicit input and scope. Passive split TC observes both directions by default. Promiscuity changes what the host accepts and requires privileges. |
-| `--active-timeout`, `--idle-timeout`, `--early-export`, `--expiration-check-interval` | Keep explicit. They affect flow boundaries, cumulative records and sweep timing. Defaults are 3600 s, 120 s, no snapshots and 60 s. Never change them in response to load. |
-| `-o/--output`, `--export-path`, `--header`, `--drop-contaminant-features`, `--packet-graph` | Keep explicit schema, destination and display choices. Default to Snappy Parquet. CSV headers and identifier removal are opt-in. The graph requires realtime file output without debug logging. Retain the old `--performance-mode` alias for saved invocations. |
-| `--threads` | Advanced override. Use five pcap workers or twelve live/replay workers capped at available logical CPUs. More workers compete with the reader, capture and writer. The thread count is not a NIC queue count except for verbs. |
-| TOML | `[config]` holds features, timeouts, sweep, early export and threads. `[output]` holds all five output settings above. Use underscore names, including the legacy `performance_mode` alias. Input and capture scope stay on the command line. |
-| `replay-bench` | Development only. Keep `--packets`, `--flows`, `--sources`, `--drain-burst`, `--payload-bytes`, `--virtual-pps` and `--ipv6` for reproducible workload generation. |
+[TOML](../config.toml) replaces [global flags](../README.md#quick-start).
+Use underscores under `[config]` and `[output]`. Specify capture inputs
+on the CLI. Unknown keys fail. The `performance_mode` alias for
+`packet_graph` remains valid. Graphs need realtime file output without debug logging.
+
+* Active and idle timeouts default to 3600 and 120 seconds. Whole seconds
+  must exceed the threshold. Sweeps default to 60 seconds. [Cumulative
+  snapshots](../README.md#flow-semantics) need a positive interval below the active timeout.
+* Positive worker counts are capped by available CPUs. Defaults are five
+  for pcap, twelve for replay and up to twelve per live domain.
+  [Independent domains](profiling/verbs.md#independent-domains) split one total budget.
+* Use a distinct [output](../README.md#output) per process. Explicit paths
+  can overwrite files. Use `drop_contaminant_features = true` to omit identifiers.
+
+### File rotation
+
+`--rotate-mib 256` or `rotate_mib = 256` under `[output]` starts a numbered
+series such as `flows.000001.parquet`, `flows.000002.parquet`. Extensionless
+paths get a numeric suffix. Use a fresh base name on a filesystem supporting
+hard links. Existing members or `.partial` files block startup. The base path
+is untouched. Rotation is off by default and unavailable for stdout.
+
+Each file repeats the requested CSV header or Parquet schema. The positive
+MiB target is checked after a complete text chunk or row group, before the
+Parquet footer. DarkFlow syncs and closes each file before publishing its
+numbered name. A failed run can leave complete members and a `.partial` file.
+Check exit status and readback. Directory changes are not synced.
 
 ### Build and state
 
@@ -65,7 +81,7 @@ would reserve the largest variant for every flow.
 
 All names below have the prefix `DARKFLOW_` unless shown in full.
 
-| Variable | Decision and reason |
+| Setting | Default or use |
 | --- | --- |
 | `EBPF_DIR` | Advanced deployment override. Search only this directory if set. Otherwise prefer embedded standard objects, then installed and development files for external builds. Non-Linux builds use offline processing and realtime stubs. |
 | `EXPERIMENT_INGRESS` | Unset means split TC. Benchmark `single-tc`, `xdp-driver` or `xdp-skb` on ingress only. **Only select `verbs` on a dedicated, isolated mlx5 port. It diverts traffic away from the kernel.** Requires the feature and `--ingress-only`, without graph or promiscuity. Invalid or unavailable selections fail. |
@@ -119,8 +135,7 @@ for each family and omit `--ingress-only`.
 
 ```bash
 python3 docs/profiling/size_event_rings.py --ingress-only --cap-mib 65 \
-    --stall-ms 120 --ipv4-hot-pps 1350000 --ipv6-hot-pps 10000
-# 8388608,131072,68157440
+  --stall-ms 120 --ipv4-hot-pps 1350000 --ipv6-hot-pps 10000
 ```
 
 Set `DARKFLOW_EXPERIMENT_RING_BYTES` to the printed value for the capture.

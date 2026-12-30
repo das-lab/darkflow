@@ -1,4 +1,4 @@
-# Performance experiments
+# Opt-in experiments
 
 Ten experiments ran on nuccore on 2026-11-24 against `2fbecc3d`. Each was
 measured against that base with matched builds, CPU affinity, and inputs. Full
@@ -24,36 +24,8 @@ It diverts traffic on a dedicated test interface.
 
 ## Compact flow state
 
-The [two-way layout](#two-way-streams) is the default for `-f rustiflow`
-across pcap, replay and realtime capture. Use `--no-default-features` for
-the scalar reference or `--no-default-features --features compact-flow` for
-the forward layout described below. Keep the same receive backend and
-other feature flags across comparisons. All output fields and their order
-stay the same.
-
-An uninterrupted forward UDP stream has identical forward and aggregate
-interarrival and payload statistics, a single open bulk, one subflow and
-one active period. Update one set of these statistics in arrival order.
-Unchanged packet, header and payload sizes share one count. The first
-size change restores all three distributions from the constant prefix
-before recording the new sample. A reply, timestamp regression, period
-boundary, zero packet length or exact integer accumulation limit restores
-ordinary state before applying the next packet. `BasicFlow` continues to
-control expiry. Closed streams and early snapshots carry their close time
-through the export queue. The encoder reconstructs and finalizes their
-statistics on the stack, keeping full records off the receive worker's
-heap during a wave of expirations.
-
-Bidirectional flows and other protocols use ordinary timing, TCP and
-lifecycle state. While all three sizes stay constant across both
-directions, a pair of counters suffices to reconstruct each distribution.
-The first distinct size restores the accumulated statistics before the
-packet is processed. Snapshots and TCP termination preserve the same
-counts, totals and variances. Once sizes vary, updates use the regular
-statistics for the rest of that flow.
-
-The smaller inline entry trades extra allocation on expanded flows
-for better locality on streams. Test the actual protocol and direction mix.
+Each `*-biflow` feature includes the preceding layout. They affect
+`-f rustiflow`. See [build choices](../configuration.md#build-and-state).
 
 ### Two-way streams
 
@@ -346,12 +318,7 @@ cargo build --locked --release --features xdp-experiment --bin darkflow-ebpf-ing
 # Objects land in target/bpfel-unknown-none/release/
 ```
 
-## Scripts
-
-| Script | Used for |
-| --- | --- |
-| `deadline_pcap.py` | Experiment 6 workloads: mostly-live and mixed-churn pcaps |
-| `generate_skewed_pcap.py` | Skewed source fanout fixture |
-| `ring_drain.sh`, `check_ring_parquet.rs` | Live drain and shutdown runs and Parquet continuity checks |
-| `single_tc_fixture.py`, `validate_single_tc.sh`, `compare_live_parquet.rs` | Experiment 7 correctness fixture and split/dual comparison |
-| `xdp_capture.sh`, `summarize_xdp.py` | Experiment 10 live runs and summaries |
+Pass `DARKFLOW_EBPF_DIR="$PWD/target/bpfel-unknown-none/release"` and
+`DARKFLOW_EXPERIMENT_INGRESS` set to `single-tc`, `xdp-driver` or
+`xdp-skb` to the receiver. Use `--ingress-only` on an isolated interface
+with no competing hooks.

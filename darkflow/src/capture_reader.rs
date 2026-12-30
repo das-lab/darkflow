@@ -1,10 +1,14 @@
-//! Shared streaming capture framing for the CLI and offline Python binding.
+//! Shared streaming PCAP/PCAPNG reader for the CLI and Python bindings.
+//!
+//! All callers use RustiFlow's libpcap-compatible packet and microsecond
+//! timestamp policy. Nanoseconds, linktype and wire length are metadata only.
+
+use std::fs::File;
+
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
-use log::warn;
 use pcap_parser::traits::PcapReaderIterator;
 use pcap_parser::{create_reader, Block, OptionCode, PcapBlockOwned, PcapError, PcapNGOption};
-use std::fs::File;
 
 #[cfg(all(
     feature = "io-uring-prefetch",
@@ -14,17 +18,12 @@ use std::fs::File;
 #[path = "pcap/prefetch.rs"]
 mod prefetch;
 
-/// libpcap's `MAXIMUM_SNAPLEN`: no Ethernet or Linux cooked capture record
-/// may be longer, and files that declare no snapshot length get this one.
+/// Maximum capture length accepted by libpcap's Ethernet/SLL readers.
 const MAXIMUM_SNAPLEN: u32 = 262_144;
-/// pcapng block type of the Packet Block that Enhanced Packet Blocks replaced.
 const OBSOLETE_PACKET_BLOCK: u32 = 2;
-/// Streaming read buffer. Each record must fit in it whole, so it is
-/// comfortably larger than `MAXIMUM_SNAPLEN` plus a record header.
+/// Must fit a whole record, including the maximum accepted snaplen.
 const READ_BUFFER_BYTES: usize = 1 << 20;
 
-/// One captured frame, with the timestamp libpcap would have reported at its
-/// default microsecond precision.
 pub(crate) struct CapturedPacket<'a> {
     pub(crate) timestamp_us: i64,
     pub(crate) timestamp_ns: i128,
@@ -33,21 +32,11 @@ pub(crate) struct CapturedPacket<'a> {
     pub(crate) data: &'a [u8],
 }
 
-/// Streams the packets of a classic pcap or pcapng file through a fixed-size
-/// buffer, with the semantics of libpcap's `pcap_next_ex`: timestamps are
-/// truncated to microseconds and frames are cut to the snapshot length.
-///
-/// The CLI warns on a truncated final record. Strict readers (the binding)
-/// use each pcapng interface's snaplen and report truncated EOF as an error,
-/// unless the native flow reader explicitly opts into recovering the prefix.
 pub(crate) struct CaptureReader {
+    pub(crate) path: String,
     blocks: Box<dyn PcapReaderIterator + Send>,
-    /// Complete bytes in the current window. Commit them before the next
-    /// refill so a returned packet can borrow the underlying buffer.
     cursor: usize,
     format: CaptureFormat,
-    allow_truncated_tail: bool,
-    truncated_tail_offset: Option<usize>,
 }
 
 enum CaptureFormat {
@@ -59,43 +48,38 @@ enum CaptureFormat {
         linktype: i32,
     },
     PcapNg {
-        /// Byte order of the current section.
         big_endian: bool,
-        /// Interfaces of the current section, indexed by interface ID.
         interfaces: Vec<PcapNgInterface>,
-        strict: bool,
-        /// Snapshot length of the first interface in the file, which is what
-        /// libpcap applies to every packet.
+        /// The first interface's snaplen spans sections, as in RustiFlow.
         snaplen: Option<u32>,
     },
 }
 
 struct PcapNgInterface {
-    /// Timestamp units per second, from `if_tsresol`.
     units_per_second: u64,
-    /// Seconds added to every timestamp, from `if_tsoffset`.
     offset_seconds: i64,
     linktype: i32,
-    snaplen: u32,
 }
 
 impl CaptureReader {
-    pub(crate) fn open(path: &str) -> anyhow::Result<Self> {
-        Self::open_with_policy(path, false)
+    /// Open using the CLI's libpcap-compatible policy and retain a same-file
+    /// handle so output configuration can reject overwriting the input.
+    pub(crate) fn open(path: &str) -> anyhow::Result<(Self, same_file::Handle)> {
+        let file = File::open(path).with_context(|| format!("cannot open {path}"))?;
+        let input = same_file::Handle::from_file(file.try_clone()?)?;
+        Ok((Self::from_file(path, file)?, input))
     }
 
-    pub(crate) fn open_with_policy(path: &str, strict: bool) -> anyhow::Result<Self> {
-        let file = File::open(path).with_context(|| format!("cannot open {path}"))?;
+    fn from_file(path: &str, file: File) -> anyhow::Result<Self> {
         #[cfg(all(
             feature = "io-uring-prefetch",
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         let file = prefetch::Reader::new(file);
+
         let mut blocks = create_reader(READ_BUFFER_BYTES, file)
-            .map_err(|e| anyhow!("{path} is not a pcap or pcapng file: {e}"))?;
-        // The legacy reader yields its file header as the first block, and a
-        // pcapng file must start with a Section Header Block.
+            .map_err(|error| anyhow!("{path} is not a pcap or pcapng file: {error}"))?;
         let (len, format) = match blocks.next() {
             Ok((len, PcapBlockOwned::LegacyHeader(header))) => (
                 len,
@@ -107,60 +91,40 @@ impl CaptureReader {
                     linktype: header.network.0 & 0xffff,
                 },
             ),
-            Ok((len, PcapBlockOwned::NG(Block::SectionHeader(shb)))) => (
+            Ok((len, PcapBlockOwned::NG(Block::SectionHeader(section)))) => (
                 len,
                 CaptureFormat::PcapNg {
-                    big_endian: shb.big_endian(),
+                    big_endian: section.big_endian(),
                     interfaces: Vec::new(),
-                    strict,
                     snaplen: None,
                 },
             ),
             Ok((_, PcapBlockOwned::Legacy(_) | PcapBlockOwned::NG(_))) => {
                 bail!("{path} does not start with a capture file header")
             }
-            Err(e) => bail!("cannot read the header of {path}: {e}"),
+            Err(error) => bail!("cannot read the header of {path}: {error}"),
         };
         blocks.consume(len);
+
         Ok(Self {
+            path: path.to_owned(),
             blocks,
             cursor: 0,
             format,
-            allow_truncated_tail: !strict,
-            truncated_tail_offset: None,
         })
     }
 
-    /// Recover only a parser-classified incomplete final record, while keeping
-    /// strict timestamp and per-interface snaplen semantics for complete frames.
-    #[allow(dead_code, reason = "Used by the offline Python binding, not the CLI")]
-    pub(crate) fn recover_truncated_tail(mut self) -> Self {
-        self.allow_truncated_tail = true;
-        self
-    }
-
-    #[allow(dead_code, reason = "Used by the offline Python binding, not the CLI")]
-    pub(crate) fn truncated_tail_offset(&self) -> Option<usize> {
-        self.truncated_tail_offset
-    }
-
-    /// The streaming parser handles refills, incomplete records and the
-    /// first frame. Borrow the same window for the following complete
-    /// classic pcap records or pcapng enhanced packets. Stop before any
-    /// change to a section or interface so the reader applies it in order.
+    /// Yield a window of packets borrowing the current parser buffer. A partly
+    /// consumed window is safe to drop because `cursor` advances per record.
     pub(crate) fn next_window(
         &mut self,
     ) -> anyhow::Result<Option<impl Iterator<Item = anyhow::Result<CapturedPacket<'_>>> + '_>> {
         loop {
-            // Refill shifts only the incomplete tail. Shifting at half capacity
-            // copies the unread half of the buffer on every full read.
             self.blocks
                 .consume_noshift(std::mem::take(&mut self.cursor));
             let offset = self.blocks.consumed();
             let buffer_start = self.blocks.data().as_ptr() as usize;
-            // The borrow `next` returns cannot leave the loop iteration, so a
-            // packet's frame is recorded as a range of the read buffer and
-            // borrowed again below. `next` parses the buffer without moving it.
+
             let (timestamp_us, timestamp_ns, linktype, wirelen, frame) = match self.blocks.next() {
                 Ok((len, block)) => {
                     self.cursor = len;
@@ -181,30 +145,24 @@ impl CaptureReader {
                 }
                 Err(PcapError::Eof) => return Ok(None),
                 Err(PcapError::Incomplete(_)) => {
-                    if let Err(e) = self.blocks.refill() {
-                        bail!("read failed at offset {offset}: {e}");
+                    if let Err(error) = self.blocks.refill() {
+                        bail!("read failed at offset {offset}: {error}");
                     }
                     continue;
                 }
                 Err(PcapError::UnexpectedEof) => {
                     self.format
                         .check_truncated_record(self.blocks.data(), offset)?;
-                    if !self.allow_truncated_tail {
-                        bail!("capture ends inside record at offset {offset}");
-                    }
-                    self.truncated_tail_offset = Some(offset);
-                    warn!(
-                        "Capture file ends inside the record at offset {offset}; ignoring that record"
-                    );
-                    return Ok(None);
+                    bail!("incomplete record at offset {offset}");
                 }
                 Err(PcapError::BufferTooSmall) => {
                     bail!(
                         "corrupt record at offset {offset}: longer than {READ_BUFFER_BYTES} bytes"
                     )
                 }
-                Err(e) => bail!("corrupt record at offset {offset}: {e}"),
+                Err(error) => bail!("corrupt record at offset {offset}: {error}"),
             };
+
             let buffer = self.blocks.data();
             assert_eq!(buffer.as_ptr() as usize, buffer_start);
             let first = CapturedPacket {
@@ -228,8 +186,6 @@ impl CaptureReader {
                     return format.next_enhanced(buffer, cursor, offset);
                 };
                 let bytes = &buffer[*cursor..];
-                // An incomplete frame must return to the streaming parser.
-                // Keep its bytes intact so refill and errors follow one path.
                 let (rest, record) = if big_endian {
                     pcap_parser::parse_pcap_frame_be(bytes)
                 } else {
@@ -264,15 +220,15 @@ fn legacy_packet(
     if record.ts_usec >= fraction_limit {
         bail!("corrupt record at offset {offset}: timestamp fraction out of range");
     }
-    let ts_usec = if nanosecond {
-        record.ts_usec / 1000
+    let timestamp_us_fraction = if nanosecond {
+        record.ts_usec / 1_000
     } else {
         record.ts_usec
     };
     Ok(CapturedPacket {
-        timestamp_us: i64::from(record.ts_sec) * 1_000_000 + i64::from(ts_usec),
+        timestamp_us: i64::from(record.ts_sec) * 1_000_000 + i64::from(timestamp_us_fraction),
         timestamp_ns: i128::from(record.ts_sec) * 1_000_000_000
-            + i128::from(record.ts_usec) * if nanosecond { 1 } else { 1000 },
+            + i128::from(record.ts_usec) * if nanosecond { 1 } else { 1_000 },
         linktype,
         wirelen: record.origlen,
         data: truncate_to_snaplen(record.data, snaplen),
@@ -284,7 +240,6 @@ fn enhanced_packet<'a>(
     epb: pcap_parser::pcapng::EnhancedPacketBlock<'a>,
     interfaces: &[PcapNgInterface],
     snaplen: Option<u32>,
-    strict: bool,
     offset: usize,
 ) -> anyhow::Result<CapturedPacket<'a>> {
     let interface = pcapng_interface(interfaces, epb.if_id, offset)?;
@@ -292,27 +247,17 @@ fn enhanced_packet<'a>(
     let timestamp_us = interface.timestamp_us(units, offset)?;
     Ok(CapturedPacket {
         timestamp_us,
-        timestamp_ns: if strict {
-            interface.timestamp_ns(units)
-        } else {
-            i128::from(timestamp_us) * 1000
-        },
+        timestamp_ns: interface.timestamp_ns(units, timestamp_us),
         linktype: interface.linktype,
         wirelen: epb.origlen,
         data: truncate_to_snaplen(
             &epb.data[..epb.data.len().min(epb.caplen as usize)],
-            if strict {
-                interface.snaplen
-            } else {
-                snaplen.unwrap_or(MAXIMUM_SNAPLEN)
-            },
+            snaplen.unwrap_or(MAXIMUM_SNAPLEN),
         ),
     })
 }
 
 impl CaptureFormat {
-    /// Only walk complete enhanced packets. Every section, interface
-    /// change or short read goes back through the streaming parser.
     fn next_enhanced<'a>(
         &self,
         buffer: &'a [u8],
@@ -323,7 +268,6 @@ impl CaptureFormat {
             big_endian,
             ref interfaces,
             snaplen,
-            strict,
         } = *self
         else {
             return None;
@@ -337,17 +281,9 @@ impl CaptureFormat {
         .ok()?;
         let record_offset = offset + *cursor;
         *cursor = buffer.len() - rest.len();
-        Some(enhanced_packet(
-            epb,
-            interfaces,
-            snaplen,
-            strict,
-            record_offset,
-        ))
+        Some(enhanced_packet(epb, interfaces, snaplen, record_offset))
     }
 
-    /// Returns the packet a block carries, or updates the reader state for a
-    /// block that carries none.
     fn packet<'a>(
         &mut self,
         block: PcapBlockOwned<'a>,
@@ -368,16 +304,12 @@ impl CaptureFormat {
                     big_endian,
                     interfaces,
                     snaplen,
-                    strict,
                 },
                 PcapBlockOwned::NG(block),
             ) => match block {
-                Block::SectionHeader(shb) => {
-                    *big_endian = shb.big_endian();
+                Block::SectionHeader(section) => {
+                    *big_endian = section.big_endian();
                     interfaces.clear();
-                    if *strict {
-                        *snaplen = None;
-                    }
                     Ok(None)
                 }
                 Block::InterfaceDescription(idb) => {
@@ -392,34 +324,24 @@ impl CaptureFormat {
                         units_per_second,
                         offset_seconds: if_tsoffset(&idb.options, *big_endian),
                         linktype: idb.linktype.0,
-                        snaplen: effective_snaplen(idb.snaplen),
                     });
                     Ok(None)
                 }
                 Block::EnhancedPacket(epb) => {
-                    enhanced_packet(epb, interfaces, *snaplen, *strict, offset).map(Some)
+                    enhanced_packet(epb, interfaces, *snaplen, offset).map(Some)
                 }
-                // A Simple Packet Block belongs to interface 0 and carries no
-                // timestamp; libpcap reports it at the interface offset.
+                // Simple Packet Blocks have no timestamp; use interface zero's offset.
                 Block::SimplePacket(spb) => {
                     let interface = pcapng_interface(interfaces, 0, offset)?;
                     let timestamp_us = interface.timestamp_us(0, offset)?;
                     Ok(Some(CapturedPacket {
                         timestamp_us,
-                        timestamp_ns: if *strict {
-                            interface.timestamp_ns(0)
-                        } else {
-                            i128::from(timestamp_us) * 1000
-                        },
+                        timestamp_ns: interface.timestamp_ns(0, timestamp_us),
                         linktype: interface.linktype,
                         wirelen: spb.origlen,
                         data: truncate_to_snaplen(
                             &spb.data[..spb.data.len().min(spb.origlen as usize)],
-                            if *strict {
-                                interface.snaplen
-                            } else {
-                                snaplen.unwrap_or(MAXIMUM_SNAPLEN)
-                            },
+                            snaplen.unwrap_or(MAXIMUM_SNAPLEN),
                         ),
                     }))
                 }
@@ -430,14 +352,12 @@ impl CaptureFormat {
                 | Block::ProcessInformation(_)
                 | Block::Custom(_) => Ok(None),
                 Block::Unknown(unknown) => {
-                    // pcap-parser reads the type as little-endian.
+                    // pcap-parser reads the block type as little-endian.
                     let block_type = if *big_endian {
                         unknown.block_type.swap_bytes()
                     } else {
                         unknown.block_type
                     };
-                    // libpcap still reads the obsolete Packet Block. Skipping
-                    // it would drop packets silently.
                     if block_type == OBSOLETE_PACKET_BLOCK {
                         bail!("unsupported obsolete pcapng Packet Block at offset {offset}");
                     }
@@ -454,9 +374,7 @@ impl CaptureFormat {
         }
     }
 
-    /// Fails if the record that runs past the end of the file was never a
-    /// plausible record, so that corruption is not mistaken for a capture that
-    /// was cut short while being written.
+    /// Distinguish invalid lengths from an interrupted final record.
     fn check_truncated_record(&self, remaining: &[u8], offset: usize) -> anyhow::Result<()> {
         match self {
             CaptureFormat::Pcap { big_endian, .. } => {
@@ -471,29 +389,18 @@ impl CaptureFormat {
                 };
                 check_legacy_caplen(caplen, offset)
             }
-            // pcapng blocks carry their own length, which the parser has
-            // already checked against the block structure.
             CaptureFormat::PcapNg { .. } => Ok(()),
         }
     }
 }
 
 impl PcapNgInterface {
-    fn timestamp_ns(&self, units: u64) -> i128 {
-        i128::from(units) * 1_000_000_000 / i128::from(self.units_per_second)
-            + i128::from(self.offset_seconds) * 1_000_000_000
-    }
-
-    /// Convert interface ticks to epoch microseconds, truncating like libpcap.
-    /// Split before applying the signed offset so it can bring large unsigned
-    /// tick counts back into range.
+    /// Apply offsets before scaling to avoid overflow and preserve sub-us time.
     fn timestamp_us(&self, units: u64, offset: usize) -> anyhow::Result<i64> {
         let (seconds, micros) = match self.units_per_second {
             1_000_000 => (units / 1_000_000, units % 1_000_000),
             1_000_000_000 => (units / 1_000_000_000, (units % 1_000_000_000) / 1_000),
             scale => {
-                // Other decimal and binary resolutions can overflow u64
-                // during scaling. The result is always below one million.
                 let fraction = u128::from(units % scale);
                 let micros = fraction * 1_000_000 / u128::from(scale);
                 (units / scale, micros as u64)
@@ -505,20 +412,27 @@ impl PcapNgInterface {
             .with_context(|| {
                 format!("corrupt packet at offset {offset}: timestamp out of range")
             })?;
-        // Classic pcap seconds fit in u32. Only pcapng offsets and timestamp
-        // units can place a packet outside the exporter's UTC date range.
         if !(DateTime::<Utc>::MIN_UTC.timestamp()..=DateTime::<Utc>::MAX_UTC.timestamp())
             .contains(&seconds)
         {
             bail!("corrupt record at offset {offset}: timestamp out of range");
         }
-        // Chrono's entire supported range fits in i64 microseconds.
         Ok(seconds * 1_000_000 + micros as i64)
+    }
+
+    fn timestamp_ns(&self, units: u64, timestamp_us: i64) -> i128 {
+        // The flow clock has already been validated and rounded down to us.
+        // Only calculate the sub-microsecond remainder for raw metadata.
+        let remainder_ns = match self.units_per_second {
+            1_000_000 => 0,
+            1_000_000_000 => units % 1_000,
+            scale => (u128::from(units % scale) * 1_000_000_000 / u128::from(scale) % 1_000) as u64,
+        };
+        i128::from(timestamp_us) * 1_000 + i128::from(remainder_ns)
     }
 }
 
-/// Decodes `if_tsoffset` in the section's byte order. pcap-parser's own
-/// decoder always reads it as little-endian.
+/// pcap-parser assumes little-endian offsets.
 fn if_tsoffset(options: &[PcapNGOption], big_endian: bool) -> i64 {
     options
         .iter()
@@ -534,8 +448,7 @@ fn if_tsoffset(options: &[PcapNGOption], big_endian: bool) -> i64 {
         })
 }
 
-/// Decodes `if_tsresol`: 10^n units per second, or 2^n when the top bit is
-/// set. pcap-parser's own decoder rejects every binary resolution.
+/// pcap-parser rejects binary resolutions; support decimal and binary scales.
 fn units_per_second(if_tsresol: u8) -> Option<u64> {
     let exponent = u32::from(if_tsresol & 0x7f);
     if if_tsresol & 0x80 == 0 {
@@ -558,8 +471,6 @@ fn pcapng_interface(
         })
 }
 
-/// libpcap rejects a classic pcap record longer than `MAXIMUM_SNAPLEN` as
-/// corrupt instead of reading it.
 fn check_legacy_caplen(caplen: u32, offset: usize) -> anyhow::Result<()> {
     if caplen > MAXIMUM_SNAPLEN {
         bail!(
@@ -569,8 +480,6 @@ fn check_legacy_caplen(caplen: u32, offset: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// libpcap treats a snapshot length of 0, or one above `MAXIMUM_SNAPLEN`, as
-/// `MAXIMUM_SNAPLEN`.
 fn effective_snaplen(snaplen: u32) -> u32 {
     if snaplen == 0 || snaplen > MAXIMUM_SNAPLEN {
         MAXIMUM_SNAPLEN
@@ -579,7 +488,6 @@ fn effective_snaplen(snaplen: u32) -> u32 {
     }
 }
 
-/// libpcap never returns more of a frame than the file's snapshot length.
 fn truncate_to_snaplen(data: &[u8], snaplen: u32) -> &[u8] {
     &data[..data.len().min(snaplen as usize)]
 }

@@ -1,3 +1,6 @@
+// Keep this path explicit: this file is also imported by the standalone
+// Python binding with `#[path]`, where implicit child-module lookup differs.
+#[path = "application/http.rs"]
 mod http;
 
 use crate::packet_features::{PacketFeatures, SYN_FLAG};
@@ -8,7 +11,23 @@ use self::http::HttpStats;
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const UNAVAILABLE: i64 = -1;
 
-pub(crate) use crate::packet_features::ApplicationProtocol;
+#[derive(Clone, Copy)]
+pub(crate) enum ApplicationProtocol {
+    Http,
+    Ftp,
+}
+
+impl ApplicationProtocol {
+    pub(crate) fn from_ports(source: u16, destination: u16) -> Option<Self> {
+        [destination, source]
+            .into_iter()
+            .find_map(|port| match port {
+                80 | 8000 | 8080 => Some(Self::Http),
+                21 => Some(Self::Ftp),
+                _ => None,
+            })
+    }
+}
 
 #[derive(Clone)]
 pub(crate) enum ApplicationStats {
@@ -90,7 +109,7 @@ impl TcpStream {
     }
 
     fn count(&self, value: i64) -> i64 {
-        // A direction absent from the capture has no transactions to count.
+        // An absent direction contributes zero.
         if self.incomplete {
             UNAVAILABLE
         } else {
